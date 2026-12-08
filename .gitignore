@@ -1,0 +1,23 @@
+# Credenciales: NUNCA subir
+.env
+*.env
+claves*
+*.key
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Datos generados por el bot
+datos/
+*.csv
+*.sqlite
+*.db
+
+# Editores / sistema
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
