@@ -76,12 +76,12 @@ class Mercado:
             self.t0 = t0
             print(f"\n[{self.periodo}] Nueva ventana: {self.tokens['titulo']}")
 
-    def leer(self):
+    def leer(self, umbral=pm.UMBRAL):
         self.actualizar()
         asks_up = pm.leer_asks(self.tokens["Up"])
         asks_down = pm.leer_asks(self.tokens["Down"])
         r = pm.analizar(asks_up, asks_down, 10)
-        pares, ganancia = pares_rentables(asks_up, asks_down)
+        pares, ganancia = pares_rentables(asks_up, asks_down, umbral)
         return {
             "hora": datetime.now().isoformat(timespec="seconds"),
             "periodo": self.periodo,

@@ -26,7 +26,17 @@ Requiere Python 3.10 o superior.
 pip install -r requirements.txt
 ```
 
-## Uso
+## Dashboard
+
+```bash
+streamlit run dashboard.py
+```
+
+Abre un panel en el navegador (http://localhost:8501) con precios en vivo de los
+mercados de 15 y 5 minutos, gráfico de la suma Up + Down contra el umbral, oportunidades
+detectadas y resumen del día. Se inicia y detiene desde la barra lateral.
+
+## Uso por terminal
 
 ```bash
 python paso1_mercado.py                       # mercado de 15 minutos, 10 pares
@@ -39,9 +49,10 @@ python paso2_monitor.py                       # monitor continuo 15m + 5m, guard
 
 - [x] Paso 1: descubrimiento del mercado y análisis del libro de órdenes
 - [x] Paso 2: monitoreo continuo y registro de lecturas en CSV (`paso2_monitor.py`)
+- [x] Dashboard web con Streamlit (`dashboard.py`)
 - [ ] Paso 3: ejecución simulada (taker y maker) con riesgo de llenado parcial
 - [ ] Paso 4: análisis de resultados (oportunidades por día, duración, ganancia neta)
 
 ## Tecnologías
 
-Python · REST APIs · análisis de libros de órdenes
+Python · REST APIs · Streamlit · pandas · Altair · análisis de libros de órdenes
