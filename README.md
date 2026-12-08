@@ -32,12 +32,13 @@ pip install -r requirements.txt
 python paso1_mercado.py                       # mercado de 15 minutos, 10 pares
 python paso1_mercado.py --periodo 5m          # mercado de 5 minutos
 python paso1_mercado.py --pares 50            # simula 50 pares
+python paso2_monitor.py                       # monitor continuo 15m + 5m, guarda CSV en datos/
 ```
 
 ## Hoja de ruta
 
 - [x] Paso 1: descubrimiento del mercado y análisis del libro de órdenes
-- [ ] Paso 2: monitoreo continuo y registro de lecturas en CSV
+- [x] Paso 2: monitoreo continuo y registro de lecturas en CSV (`paso2_monitor.py`)
 - [ ] Paso 3: ejecución simulada (taker y maker) con riesgo de llenado parcial
 - [ ] Paso 4: análisis de resultados (oportunidades por día, duración, ganancia neta)
 
