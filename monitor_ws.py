@@ -80,7 +80,7 @@ class MonitorWS:
     """Corre en un hilo aparte; el dashboard o la terminal leen su estado()."""
 
     def __init__(self):
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._parar = threading.Event()
         self._hilo = None
         self._ws_inicial = False
@@ -93,6 +93,7 @@ class MonitorWS:
         self.episodios = deque(maxlen=500)   # oportunidades cerradas
         self.errores = deque(maxlen=5)
         self.mensajes = 0
+        self.simulador = None                # opcional: simulador.SimuladorTaker
 
     # ----------------------------------------------------------- control
 
@@ -177,6 +178,8 @@ class MonitorWS:
                     if t0 != m.t0:
                         await self._cambiar_ventana(ws, m, t0)
                 self._foto()
+                if self.simulador:
+                    self.simulador.tick()
                 await asyncio.sleep(1)
         except asyncio.CancelledError:
             raise
@@ -283,6 +286,8 @@ class MonitorWS:
             costo = pu + pd + pm.comision(1, pu) + pm.comision(1, pd)
             ep = m.episodio
             if ep is None:
+                if self.simulador:
+                    self.simulador.al_abrir_oportunidad(self, m, asks_up, asks_down)
                 m.episodio = {
                     "inicio": ahora_iso(), "_t": time.time(), "periodo": m.periodo,
                     "slug": m.slug, "seg_restantes_al_inicio": resta,

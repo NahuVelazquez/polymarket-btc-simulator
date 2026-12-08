@@ -52,7 +52,9 @@ python monitor_ws.py                          # monitor en tiempo real (WebSocke
 - [x] Paso 2: monitoreo continuo y registro de lecturas en CSV (`paso2_monitor.py`)
 - [x] Dashboard web con Streamlit (`dashboard.py`)
 - [x] Datos en tiempo real por WebSocket, con registro de cada oportunidad y su duración (`monitor_ws.py`)
-- [ ] Paso 3: ejecución simulada (taker y maker) con riesgo de llenado parcial
+- [x] Paso 3a: ejecución simulada en modo taker con demora configurable, patas sueltas,
+      liquidación al cierre de la ventana y saldo virtual (`simulador.py`)
+- [ ] Paso 3b: ejecución simulada en modo maker (órdenes límite)
 - [ ] Paso 4: análisis de resultados (oportunidades por día, duración, ganancia neta)
 
 ## Tecnologías

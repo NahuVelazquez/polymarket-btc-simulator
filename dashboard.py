@@ -16,6 +16,7 @@ import streamlit as st
 
 import paso1_mercado as pm
 from monitor_ws import MonitorWS
+from simulador import SimuladorTaker
 from paso2_monitor import CARPETA_DATOS
 
 st.set_page_config(page_title="Polymarket BTC - Simulador", page_icon="📈", layout="wide")
@@ -47,8 +48,18 @@ with st.sidebar:
     umbral = st.number_input("Umbral del par (≤)", 0.80, 1.00, pm.UMBRAL, 0.01, format="%.2f")
     mon.umbral = umbral  # se puede cambiar en caliente
 
+    st.subheader("Simulación (taker)")
+    simular = st.toggle("Simular operaciones", value=True, disabled=mon.corriendo)
+    saldo_ini = st.number_input("Saldo inicial (USD)", 10.0, 100000.0, 100.0, 10.0,
+                                disabled=mon.corriendo)
+    demora = st.slider("Demora de las órdenes (ms)", 0, 2000, 300, 50, disabled=mon.corriendo,
+                       help="Tiempo entre que el bot ve la oportunidad y que su orden llega a "
+                            "Polymarket. Desde Argentina, 200-500 ms es razonable.")
+    max_pares = st.number_input("Máximo de pares por operación", 1, 10000, 50, disabled=mon.corriendo)
+
     c1, c2 = st.columns(2)
     if c1.button("▶ Iniciar", width="stretch", disabled=mon.corriendo or not periodos):
+        mon.simulador = SimuladorTaker(saldo_ini, demora, max_pares) if simular else None
         mon.iniciar(periodos, umbral)
         st.rerun()
     if c2.button("■ Detener", width="stretch", disabled=not mon.corriendo):
@@ -130,6 +141,46 @@ def panel_en_vivo():
 
     for err in e["errores"][-3:]:
         st.warning(err)
+
+    # --- Simulacion de operaciones ---
+    sim = mon.simulador
+    if sim:
+        s = sim.estado()
+        st.divider()
+        st.subheader("💼 Simulación de operaciones (taker)")
+        st.caption(f"Demora {sim.demora_ms} ms · máx. {sim.max_pares} pares por operación · "
+                   f"saldo inicial ${sim.saldo_inicial:.2f}")
+        a, b, c, d = st.columns(4)
+        a.metric("Saldo disponible", f"${s['saldo']:.2f}")
+        b.metric("En juego (esperando cierre)", f"${s['en_juego']:.2f}")
+        c.metric("Ganancia neta (cerradas)", f"${s['ganancia_neta']:+.2f}")
+        tomadas = s["llenadas"] / s["disparadas"] * 100 if s["disparadas"] else 0
+        d.metric("Órdenes que llegaron a tiempo", f"{tomadas:.0f}%",
+                 help="De las órdenes disparadas, cuántas compraron al menos una acción.")
+        a, b, c, _ = st.columns(4)
+        a.metric("Oportunidades vistas", s["oportunidades_vistas"])
+        b.metric("Perdidas por demora", s["perdidas_por_demora"])
+        c.metric("Con pata suelta", s["con_pata_suelta"],
+                 help="Se llenó un lado más que el otro: esas acciones quedan apostadas.")
+
+        if len(s["historial_saldo"]) > 1:
+            hs = pd.DataFrame(s["historial_saldo"], columns=["hora", "saldo"])
+            hs["hora"] = pd.to_datetime(hs["hora"])
+            st.markdown("**Saldo disponible**, baja al comprar y sube al cobrar en el cierre")
+            graf = alt.Chart(hs).mark_line(strokeWidth=2, interpolate="step-after",
+                                           color=COLORES["15m"]).encode(
+                x=alt.X("hora:T", title=None),
+                y=alt.Y("saldo:Q", title="USD", scale=alt.Scale(zero=False)),
+                tooltip=[alt.Tooltip("hora:T", format="%H:%M:%S"),
+                         alt.Tooltip("saldo:Q", format="$.2f")])
+            st.altair_chart(graf.properties(height=220), width="stretch")
+
+        if s["operaciones"]:
+            ops_df = pd.DataFrame(s["operaciones"]).iloc[::-1]
+            st.dataframe(ops_df[["id", "detectada", "periodo", "estado", "pares_objetivo",
+                                 "acciones_up", "acciones_down", "lado_suelto", "costo_total",
+                                 "ganador", "pago", "resultado"]],
+                         hide_index=True, width="stretch")
 
 
 panel_en_vivo()

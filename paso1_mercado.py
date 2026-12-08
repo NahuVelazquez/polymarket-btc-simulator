@@ -75,6 +75,24 @@ def buscar_tokens(slug: str) -> dict:
     return {"titulo": evento.get("title", slug), "Up": tokens["Up"], "Down": tokens["Down"]}
 
 
+def resultado(slug: str):
+    """
+    Devuelve 'Up' o 'Down' si la ventana ya se resolvio, o None si todavia no.
+    Se considera resuelta cuando el mercado figura cerrado y un resultado vale ~1.
+    """
+    r = requests.get(f"{GAMMA_URL}/events/slug/{slug}", timeout=10)
+    r.raise_for_status()
+    mercado = r.json()["markets"][0]
+    if not mercado.get("closed"):
+        return None
+    nombres = _parsear_lista(mercado.get("outcomes")) or ["Up", "Down"]
+    precios = [float(x) for x in (_parsear_lista(mercado.get("outcomePrices")) or [])]
+    for nombre, precio in zip(nombres, precios):
+        if precio >= 0.99:
+            return nombre
+    return None
+
+
 # ---------------------------------------------------------------------------
 # 2. Leer libros de ordenes
 # ---------------------------------------------------------------------------
