@@ -26,24 +26,49 @@ Requiere Python 3.10 o superior.
 pip install -r requirements.txt
 ```
 
-## Dashboard
+## Uso
+
+El bot y el dashboard corren por separado, así el bot puede quedar funcionando
+varias horas aunque cierres o recargues el panel.
+
+**1. Bot** (en una ventana de terminal):
+
+```bash
+python correr_bot.py                      # 15m y 5m, demora simulada 300 ms, saldo $100
+python correr_bot.py --demora 500         # otra demora (cada demora tiene su propio saldo)
+python correr_bot.py --reiniciar          # empieza la simulación de cero
+python correr_bot.py --sin-simulacion     # solo registra oportunidades
+```
+
+Se corta con `Ctrl + C` y muestra un reporte final. Si se corta, al volver a
+correrlo retoma el saldo y liquida las operaciones que quedaron pendientes.
+
+**2. Dashboard** (en otra ventana):
 
 ```bash
 streamlit run dashboard.py
 ```
 
-Abre un panel en el navegador (http://localhost:8501) con precios **en tiempo real
-por WebSocket** de los mercados de 15 y 5 minutos, gráfico de la suma Up + Down contra el umbral, oportunidades
-detectadas y resumen del día. Se inicia y detiene desde la barra lateral.
+Abre un visor en el navegador (http://localhost:8501) con precios en tiempo real,
+gráfico de la suma Up + Down contra el umbral, la simulación de operaciones y el
+resumen del día.
 
-## Uso por terminal
+### Archivos que genera (`datos/`)
+
+| Archivo | Contenido |
+|---|---|
+| `lecturas_FECHA.csv` | Una foto por segundo de cada mercado |
+| `oportunidades_FECHA.csv` | Cada oportunidad con inicio, fin, duración, pares y ganancia máxima |
+| `operaciones_FECHA.csv` | Cada operación simulada y su resultado |
+| `simulador_demoraXms.json` | Estado del simulador (saldo y operaciones) para retomar |
+| `bot.log` | Registro de eventos: conexiones, reconexiones, errores, operaciones |
+
+### Herramientas de diagnóstico
 
 ```bash
-python paso1_mercado.py                       # mercado de 15 minutos, 10 pares
-python paso1_mercado.py --periodo 5m          # mercado de 5 minutos
-python paso1_mercado.py --pares 50            # simula 50 pares
-python paso2_monitor.py                       # monitor por consultas (REST) cada 2 s
-python monitor_ws.py                          # monitor en tiempo real (WebSocket)
+python paso1_mercado.py                   # una lectura puntual del mercado actual
+python paso2_monitor.py                   # monitor por consultas REST cada 2 s
+python monitor_ws.py                      # monitor WebSocket sin simulación
 ```
 
 ## Hoja de ruta
@@ -54,6 +79,8 @@ python monitor_ws.py                          # monitor en tiempo real (WebSocke
 - [x] Datos en tiempo real por WebSocket, con registro de cada oportunidad y su duración (`monitor_ws.py`)
 - [x] Paso 3a: ejecución simulada en modo taker con demora configurable, patas sueltas,
       liquidación al cierre de la ventana y saldo virtual (`simulador.py`)
+- [x] Versión estable para correr horas: bot separado del dashboard, reconexión ante
+      conexiones muertas, estado persistente y registro de eventos (`correr_bot.py`)
 - [ ] Paso 3b: ejecución simulada en modo maker (órdenes límite)
 - [ ] Paso 4: análisis de resultados (oportunidades por día, duración, ganancia neta)
 

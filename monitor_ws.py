@@ -23,6 +23,7 @@ import argparse
 import asyncio
 import csv
 import json
+import logging
 import os
 import threading
 import time
@@ -38,7 +39,10 @@ except ImportError:  # versiones anteriores
     from websockets import connect
 
 WS_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
-SEG_LATIDO = 10  # Polymarket pide un PING cada 10 segundos
+SEG_LATIDO = 10      # Polymarket pide un PING cada 10 segundos
+SEG_SIN_DATOS = 30   # sin ningun mensaje en este tiempo -> reconectar
+
+log = logging.getLogger("bot")
 
 COLUMNAS_OP = [
     "inicio", "fin", "duracion_ms", "periodo", "slug", "seg_restantes_al_inicio",
@@ -93,6 +97,9 @@ class MonitorWS:
         self.episodios = deque(maxlen=500)   # oportunidades cerradas
         self.errores = deque(maxlen=5)
         self.mensajes = 0
+        self.reconexiones = 0
+        self.inicio = None
+        self._ultimo_msg = 0.0
         self.simulador = None                # opcional: simulador.SimuladorTaker
 
     # ----------------------------------------------------------- control
@@ -105,6 +112,7 @@ class MonitorWS:
         self.libros = {}
         self._parar.clear()
         self.corriendo = True
+        self.inicio = time.time()
         self._hilo = threading.Thread(target=lambda: asyncio.run(self._principal()), daemon=True)
         self._hilo.start()
 
@@ -125,6 +133,9 @@ class MonitorWS:
                 "corriendo": self.corriendo,
                 "conectado": self.conectado,
                 "mensajes": self.mensajes,
+                "reconexiones": self.reconexiones,
+                "inicio": self.inicio,
+                "umbral": self.umbral,
                 "mercados": {p: (dict(m.ultimo) if m.ultimo else None, m.titulo,
                                  m.episodio is not None)
                              for p, m in self.mercados.items()},
@@ -134,6 +145,7 @@ class MonitorWS:
             }
 
     def _error(self, texto):
+        log.warning(texto)
         with self._lock:
             self.errores.append(f"{datetime.now():%H:%M:%S} {texto}")
 
@@ -144,6 +156,8 @@ class MonitorWS:
             try:
                 async with connect(WS_URL, ping_interval=None) as ws:
                     self.conectado = True
+                    self._ultimo_msg = time.time()
+                    log.info("WebSocket conectado")
                     self._ws_inicial = False
                     with self._lock:
                         self.libros = {}
@@ -162,6 +176,8 @@ class MonitorWS:
                     self._error(f"conexión: {e!r}")
             self.conectado = False
             if not self._parar.is_set():
+                self.reconexiones += 1
+                log.info("Reconectando en 2 s (reconexión n.º %d)", self.reconexiones)
                 await asyncio.sleep(2)  # reintento
 
     async def _latido(self, ws):
@@ -177,6 +193,9 @@ class MonitorWS:
                     t0 = pm.inicio_ventana(m.periodo)
                     if t0 != m.t0:
                         await self._cambiar_ventana(ws, m, t0)
+                if time.time() - self._ultimo_msg > SEG_SIN_DATOS:
+                    self._error(f"{SEG_SIN_DATOS} s sin datos: la conexión parece muerta, reconectando")
+                    break
                 self._foto()
                 if self.simulador:
                     self.simulador.tick()
@@ -206,6 +225,7 @@ class MonitorWS:
             m.up, m.down = tokens["Up"], tokens["Down"]
             m.ultimo = None
 
+        log.info("[%s] Suscripto a la ventana: %s", m.periodo, m.titulo)
         nuevos = [m.up, m.down]
         if not self._ws_inicial:
             await ws.send(json.dumps({"type": "market", "assets_ids": nuevos}))
@@ -218,6 +238,7 @@ class MonitorWS:
     # ----------------------------------------------------------- mensajes
 
     def _procesar(self, crudo):
+        self._ultimo_msg = time.time()
         if not isinstance(crudo, str) or crudo.strip() in ("", "PONG"):
             return
         try:
@@ -313,6 +334,8 @@ class MonitorWS:
         ep["max_ganancia"] = round(ep["max_ganancia"], 4)
         self.episodios.append(ep)
         anexar_csv("oportunidades", COLUMNAS_OP, ep)
+        log.info("Oportunidad [%s] duró %d ms, hasta %s pares, ganancia máx. $%s",
+                 ep["periodo"], ep["duracion_ms"], ep["max_pares"], ep["max_ganancia"])
         m.episodio = None
 
     def _foto(self):

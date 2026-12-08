@@ -15,6 +15,9 @@ Todo se registra en datos/operaciones_FECHA.csv y en un saldo virtual.
 """
 
 import asyncio
+import json
+import logging
+import os
 import threading
 import time
 from collections import deque
@@ -22,6 +25,9 @@ from datetime import datetime
 
 import paso1_mercado as pm
 from monitor_ws import anexar_csv
+from paso2_monitor import CARPETA_DATOS
+
+log = logging.getLogger("bot")
 
 COLUMNAS_OPER = [
     "id", "detectada", "ejecutada", "periodo", "slug", "demora_ms", "pares_objetivo",
@@ -72,8 +78,10 @@ def llenar(asks, cantidad, limite):
 
 class SimuladorTaker:
 
-    def __init__(self, saldo_inicial=100.0, demora_ms=300, max_pares=50, max_por_ventana=3):
+    def __init__(self, saldo_inicial=100.0, demora_ms=300, max_pares=50, max_por_ventana=3,
+                 archivo_estado=None):
         self._lock = threading.RLock()
+        self.archivo_estado = archivo_estado
         self.saldo_inicial = saldo_inicial
         self.saldo = saldo_inicial
         self.demora_ms = demora_ms
@@ -146,6 +154,9 @@ class SimuladorTaker:
                 self.saldo -= costo
                 self._anotar_saldo()
             self.operaciones.append(op)
+            log.info("Operación #%d [%s]: %s (Up %s / Down %s, costo $%s)", op["id"], op["periodo"],
+                     op["estado"], op["acciones_up"], op["acciones_down"], op["costo_total"])
+            self.guardar()
 
     # ----------------------------------------------------------- liquidacion
 
@@ -184,9 +195,48 @@ class SimuladorTaker:
                                "estado": "cerrada"})
                     self.saldo += pago
                     anexar_csv("operaciones", COLUMNAS_OPER, op)
+                    log.info("Operación #%d liquidada: ganó %s, cobra $%s, resultado $%+.4f",
+                             op["id"], ganador, op["pago"], op["resultado"])
                 self._anotar_saldo()
+                self.guardar()
         finally:
             self._resolviendo = False
+
+    # ----------------------------------------------------------- persistencia
+
+    def guardar(self):
+        """Guarda saldo y operaciones para poder retomar si el bot se corta."""
+        if not self.archivo_estado:
+            return
+        with self._lock:
+            datos = {
+                "config": {"saldo_inicial": self.saldo_inicial, "demora_ms": self.demora_ms,
+                           "max_pares": self.max_pares, "max_por_ventana": self.max_por_ventana},
+                "saldo": self.saldo,
+                "siguiente_id": self._siguiente_id,
+                "oportunidades_vistas": self.oportunidades_vistas,
+                "por_ventana": self.por_ventana,
+                "operaciones": list(self.operaciones),
+                "historial_saldo": list(self.historial_saldo),
+                "guardado": datetime.now().isoformat(timespec="seconds"),
+            }
+        escribir_json(self.archivo_estado, datos)
+
+    def cargar(self):
+        """Retoma un estado guardado. Devuelve True si habia uno."""
+        if not self.archivo_estado or not os.path.exists(self.archivo_estado):
+            return False
+        with open(self.archivo_estado, encoding="utf-8") as f:
+            d = json.load(f)
+        with self._lock:
+            self.saldo_inicial = d["config"]["saldo_inicial"]
+            self.saldo = d["saldo"]
+            self._siguiente_id = d["siguiente_id"]
+            self.oportunidades_vistas = d["oportunidades_vistas"]
+            self.por_ventana = d["por_ventana"]
+            self.operaciones = deque(d["operaciones"], maxlen=1000)
+            self.historial_saldo = deque([tuple(x) for x in d["historial_saldo"]], maxlen=5000)
+        return True
 
     # ----------------------------------------------------------- estado
 
@@ -200,6 +250,8 @@ class SimuladorTaker:
             en_juego = sum(o["costo_total"] for o in ops if o["estado"] == "esperando cierre")
             llenadas = [o for o in ops if o["estado"] != "perdida por demora"]
             return {
+                "config": {"saldo_inicial": self.saldo_inicial, "demora_ms": self.demora_ms,
+                           "max_pares": self.max_pares},
                 "saldo": self.saldo,
                 "en_juego": en_juego,
                 "ganancia_neta": sum(o["resultado"] for o in cerradas),
@@ -211,3 +263,22 @@ class SimuladorTaker:
                 "operaciones": ops,
                 "historial_saldo": list(self.historial_saldo),
             }
+
+
+def escribir_json(ruta, datos):
+    """Escribe en un archivo temporal y lo renombra, asi nunca queda un JSON a medias."""
+    os.makedirs(os.path.dirname(ruta) or ".", exist_ok=True)
+    tmp = ruta + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(datos, f, ensure_ascii=False)
+    for _ in range(5):  # en Windows puede fallar si el dashboard lo esta leyendo justo
+        try:
+            os.replace(tmp, ruta)
+            return
+        except PermissionError:
+            time.sleep(0.05)
+
+
+def archivo_estado_para(demora_ms):
+    """Un archivo de estado por demora: asi cada prueba tiene su propio saldo."""
+    return os.path.join(CARPETA_DATOS, f"simulador_demora{demora_ms}ms.json")
