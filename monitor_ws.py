@@ -41,6 +41,7 @@ except ImportError:  # versiones anteriores
 WS_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 SEG_LATIDO = 10      # Polymarket pide un PING cada 10 segundos
 SEG_SIN_DATOS = 30   # sin ningun mensaje en este tiempo -> reconectar
+SEG_MERCADO_QUIETO = 90  # un mercado sin cambios en su libro este tiempo -> reconectar
 
 log = logging.getLogger("bot")
 
@@ -77,6 +78,7 @@ class MercadoWS:
         self.up = None
         self.down = None
         self.ultimo = None       # ultima evaluacion (mismas columnas que lecturas)
+        self.ultimo_cambio = 0.0 # hora del ultimo cambio recibido en sus libros
         self.episodio = None     # oportunidad en curso, si hay
 
 
@@ -163,6 +165,7 @@ class MonitorWS:
                         self.libros = {}
                         for m in self.mercados.values():
                             m.t0 = None  # fuerza a suscribirse de nuevo
+                            m.up = m.down = None  # conexion nueva: no hay nada que desuscribir
                     tareas = [asyncio.create_task(self._latido(ws)),
                               asyncio.create_task(self._reloj(ws))]
                     try:
@@ -196,6 +199,12 @@ class MonitorWS:
                 if time.time() - self._ultimo_msg > SEG_SIN_DATOS:
                     self._error(f"{SEG_SIN_DATOS} s sin datos: la conexión parece muerta, reconectando")
                     break
+                quietos = [m.periodo for m in self.mercados.values()
+                           if m.up and time.time() - m.ultimo_cambio > SEG_MERCADO_QUIETO]
+                if quietos:
+                    self._error(f"{quietos} sin cambios hace {SEG_MERCADO_QUIETO} s: "
+                                "datos congelados, reconectando")
+                    break
                 self._foto()
                 if self.simulador:
                     self.simulador.tick()
@@ -216,7 +225,8 @@ class MonitorWS:
                 m.t0_fallido = t0
             return  # se reintenta en el proximo segundo
 
-        viejos = [a for a in (m.up, m.down) if a]
+        nuevos = [tokens["Up"], tokens["Down"]]
+        viejos = [a for a in (m.up, m.down) if a and a not in nuevos]
         with self._lock:
             self._cerrar_episodio(m)
             for a in viejos:
@@ -224,9 +234,9 @@ class MonitorWS:
             m.t0, m.slug, m.titulo = t0, slug, tokens["titulo"]
             m.up, m.down = tokens["Up"], tokens["Down"]
             m.ultimo = None
+            m.ultimo_cambio = time.time()
 
         log.info("[%s] Suscripto a la ventana: %s", m.periodo, m.titulo)
-        nuevos = [m.up, m.down]
         if not self._ws_inicial:
             await ws.send(json.dumps({"type": "market", "assets_ids": nuevos}))
             self._ws_inicial = True
@@ -275,6 +285,7 @@ class MonitorWS:
 
             for m in self.mercados.values():
                 if m.up in tocados or m.down in tocados:
+                    m.ultimo_cambio = time.time()
                     self._evaluar(m)
 
     def _evaluar(self, m):
