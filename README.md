@@ -32,8 +32,8 @@ pip install -r requirements.txt
 streamlit run dashboard.py
 ```
 
-Abre un panel en el navegador (http://localhost:8501) con precios en vivo de los
-mercados de 15 y 5 minutos, gráfico de la suma Up + Down contra el umbral, oportunidades
+Abre un panel en el navegador (http://localhost:8501) con precios **en tiempo real
+por WebSocket** de los mercados de 15 y 5 minutos, gráfico de la suma Up + Down contra el umbral, oportunidades
 detectadas y resumen del día. Se inicia y detiene desde la barra lateral.
 
 ## Uso por terminal
@@ -42,7 +42,8 @@ detectadas y resumen del día. Se inicia y detiene desde la barra lateral.
 python paso1_mercado.py                       # mercado de 15 minutos, 10 pares
 python paso1_mercado.py --periodo 5m          # mercado de 5 minutos
 python paso1_mercado.py --pares 50            # simula 50 pares
-python paso2_monitor.py                       # monitor continuo 15m + 5m, guarda CSV en datos/
+python paso2_monitor.py                       # monitor por consultas (REST) cada 2 s
+python monitor_ws.py                          # monitor en tiempo real (WebSocket)
 ```
 
 ## Hoja de ruta
@@ -50,9 +51,10 @@ python paso2_monitor.py                       # monitor continuo 15m + 5m, guard
 - [x] Paso 1: descubrimiento del mercado y análisis del libro de órdenes
 - [x] Paso 2: monitoreo continuo y registro de lecturas en CSV (`paso2_monitor.py`)
 - [x] Dashboard web con Streamlit (`dashboard.py`)
+- [x] Datos en tiempo real por WebSocket, con registro de cada oportunidad y su duración (`monitor_ws.py`)
 - [ ] Paso 3: ejecución simulada (taker y maker) con riesgo de llenado parcial
 - [ ] Paso 4: análisis de resultados (oportunidades por día, duración, ganancia neta)
 
 ## Tecnologías
 
-Python · REST APIs · Streamlit · pandas · Altair · análisis de libros de órdenes
+Python · REST APIs · WebSockets (asyncio) · hilos · Streamlit · pandas · Altair · análisis de libros de órdenes
