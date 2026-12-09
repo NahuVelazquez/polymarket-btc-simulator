@@ -61,6 +61,7 @@ resumen del día.
 | `oportunidades_FECHA.csv` | Cada oportunidad con inicio, fin, duración, pares y ganancia máxima |
 | `operaciones_FECHA.csv` | Cada operación simulada y su resultado |
 | `simulador_demoraXms.json` | Estado del simulador (saldo y operaciones) para retomar |
+| `diagnostico_FECHA.csv` | Una fila por segundo: mensajes, atraso de los datos, cola, trabas del bot y tiempo de procesamiento |
 | `bot.log` | Registro de eventos: conexiones, reconexiones, errores, operaciones y,
   cada 5 minutos, mensajes por segundo y atraso de los datos |
 

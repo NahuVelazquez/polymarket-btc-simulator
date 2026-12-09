@@ -10,10 +10,15 @@ una vez por segundo para la foto.
 
 Tambien mide el ATRASO: cuanto tarda cada mensaje desde que Polymarket lo
 genera hasta que el bot lo procesa (usando la marca de tiempo del mensaje).
+Como el reloj de la PC puede estar corrido, lo importante es la COLA: el
+atraso por encima del minimo de los ultimos 10 minutos. Cada segundo se
+anota tambien si el bot se trabo (bucle_max_ms) y cuanto tiempo uso
+procesando (proceso_ms), para saber si un atraso es nuestro o viene de afuera.
 
 Guarda en datos/:
   - lecturas_FECHA.csv      -> una foto por segundo de cada mercado
   - oportunidades_FECHA.csv -> cada oportunidad, con inicio, fin, duracion y atraso
+  - diagnostico_FECHA.csv   -> una fila por segundo con atraso, trabas y procesamiento
 
 Uso por terminal:
   python monitor_ws.py                    -> 15m y 5m
@@ -66,8 +71,15 @@ log = logging.getLogger("bot")
 
 COLUMNAS_OP = [
     "inicio", "fin", "duracion_ms", "periodo", "slug", "seg_restantes_al_inicio",
-    "mejor_costo_par", "max_pares", "max_ganancia", "actualizaciones", "atraso_ms",
+    "mejor_costo_par", "max_pares", "max_ganancia", "actualizaciones", "atraso_ms", "cola_ms",
 ]
+
+# Una fila por segundo para diagnosticar el atraso
+COLUMNAS_DIAG = [
+    "hora", "mensajes", "atraso_min", "atraso_p50", "atraso_max", "cola_p50", "cola_max",
+    "bucle_max_ms", "proceso_ms",
+]
+SEG_BASE_ATRASO = 600  # la "base" del atraso es el minimo de los ultimos 10 minutos
 
 
 def ahora_iso():
@@ -197,11 +209,15 @@ class MonitorWS:
         self.inicio = None
         self.simulador = None
         self._ultimo_msg = 0.0
-        # medicion de atraso (ms): ultimos valores y el atraso del mensaje actual
-        self.atrasos = deque(maxlen=5000)
+        # medicion de atraso (ms)
         self._atraso_actual = None
+        self._atrasos_seg = []          # atrasos de los mensajes de este segundo
+        self._proceso_seg = 0.0         # segundos usados en _procesar en este segundo
+        self._bucle_max_seg = 0.0       # mayor traba del bucle en este segundo
+        self._mensajes_seg = 0
+        self._minimos = deque(maxlen=SEG_BASE_ATRASO)  # minimo de cada segundo
+        self.diagnostico = deque(maxlen=SEG_RESUMEN_LOG)  # filas de los ultimos 5 min
         self._ultimo_resumen = 0.0
-        self._mensajes_resumen = 0
 
     # ----------------------------------------------------------- control
 
@@ -228,20 +244,28 @@ class MonitorWS:
         self.corriendo = False
         self.conectado = False
 
-    def estadisticas_atraso(self):
-        """Percentiles del atraso. 'cola' = atraso por encima del minimo visto, que
-        elimina la diferencia de reloj entre tu PC y Polymarket."""
+    def base_atraso(self):
+        """Minimo atraso de los ultimos 10 min: el viaje 'limpio' + la diferencia de reloj."""
+        return min(self._minimos) if self._minimos else None
+
+    def estadisticas_atraso(self, segundos=60):
+        """Resumen de los ultimos 'segundos' a partir de las filas de diagnostico."""
         with self._lock:
-            valores = sorted(self.atrasos)
-        if not valores:
-            return {"p50": None, "p95": None, "max": None, "cola_p95": None, "muestras": 0}
-        n = len(valores)
-        minimo = valores[0]
+            filas = [f for f in list(self.diagnostico)[-segundos:] if f["atraso_p50"] != ""]
+        if not filas:
+            return {"p50": None, "p95": None, "max": None, "cola_p95": None,
+                    "cola_max": None, "seg_cola_500": 0, "bucle_max": None, "muestras": 0}
+        p50s = sorted(f["atraso_p50"] for f in filas)
+        colas = sorted(f["cola_max"] for f in filas)
+        n = len(filas)
         return {
-            "p50": int(valores[n // 2]),
-            "p95": int(valores[min(n - 1, int(n * 0.95))]),
-            "max": int(valores[-1]),
-            "cola_p95": int(valores[min(n - 1, int(n * 0.95))] - minimo),
+            "p50": p50s[n // 2],
+            "p95": p50s[min(n - 1, int(n * 0.95))],
+            "max": max(f["atraso_max"] for f in filas),
+            "cola_p95": colas[min(n - 1, int(n * 0.95))],
+            "cola_max": colas[-1],
+            "seg_cola_500": sum(1 for c in colas if c > 500),
+            "bucle_max": max(f["bucle_max_ms"] for f in filas),
             "muestras": n,
         }
 
@@ -290,7 +314,8 @@ class MonitorWS:
                             m.t0 = None           # fuerza a suscribirse de nuevo
                             m.up = m.down = None  # conexion nueva: nada que desuscribir
                     tareas = [asyncio.create_task(self._latido(ws)),
-                              asyncio.create_task(self._reloj(ws))]
+                              asyncio.create_task(self._reloj(ws)),
+                              asyncio.create_task(self._vigia_bucle())]
                     try:
                         async for crudo in ws:
                             self._procesar(crudo)
@@ -311,6 +336,15 @@ class MonitorWS:
             await asyncio.sleep(SEG_LATIDO)
             await ws.send("PING")
 
+    async def _vigia_bucle(self):
+        """Duerme 50 ms y mide cuanto se paso: si el bot se traba, se despierta tarde."""
+        while True:
+            t = time.perf_counter()
+            await asyncio.sleep(0.05)
+            exceso = time.perf_counter() - t - 0.05
+            if exceso > self._bucle_max_seg:
+                self._bucle_max_seg = exceso
+
     async def _reloj(self, ws):
         """Cada segundo: revisa cambio de ventana, conexion congelada y guarda una foto."""
         try:
@@ -330,6 +364,7 @@ class MonitorWS:
                                 "datos congelados, reconectando")
                     break
                 self._foto()
+                self._registrar_diagnostico()
                 if self.simulador:
                     self.simulador.tick()
                 if ahora - self._ultimo_resumen >= SEG_RESUMEN_LOG:
@@ -341,12 +376,39 @@ class MonitorWS:
             self._error(f"reloj: {e!r}")
         await ws.close()  # al detener (o ante un error) se corta la conexion
 
+    def _registrar_diagnostico(self):
+        with self._lock:
+            atrasos = sorted(self._atrasos_seg)
+            fila = {"hora": datetime.now().isoformat(timespec="seconds"),
+                    "mensajes": self._mensajes_seg,
+                    "bucle_max_ms": round(self._bucle_max_seg * 1000, 1),
+                    "proceso_ms": round(self._proceso_seg * 1000, 1)}
+            if atrasos:
+                self._minimos.append(atrasos[0])
+                base = min(self._minimos)
+                p50 = atrasos[len(atrasos) // 2]
+                fila.update({"atraso_min": round(atrasos[0]), "atraso_p50": round(p50),
+                             "atraso_max": round(atrasos[-1]),
+                             "cola_p50": round(p50 - base), "cola_max": round(atrasos[-1] - base)})
+            else:
+                fila.update({k: "" for k in ("atraso_min", "atraso_p50", "atraso_max",
+                                             "cola_p50", "cola_max")})
+            self.diagnostico.append(fila)
+            self._atrasos_seg, self._proceso_seg = [], 0.0
+            self._bucle_max_seg, self._mensajes_seg = 0.0, 0
+        ESCRITOR.anexar("diagnostico", COLUMNAS_DIAG, fila)
+
     def _resumen_rendimiento(self, ahora):
-        a = self.estadisticas_atraso()
-        tasa = (self.mensajes - self._mensajes_resumen) / (ahora - self._ultimo_resumen)
-        log.info("Rendimiento: %.0f msg/s | atraso p50 %s ms, p95 %s ms, máx %s ms | cola p95 %s ms",
-                 tasa, a["p50"], a["p95"], a["max"], a["cola_p95"])
-        self._ultimo_resumen, self._mensajes_resumen = ahora, self.mensajes
+        a = self.estadisticas_atraso(SEG_RESUMEN_LOG)
+        with self._lock:
+            filas = list(self.diagnostico)
+        tasa = sum(f["mensajes"] for f in filas) / max(len(filas), 1)
+        proceso = sum(f["proceso_ms"] for f in filas) / max(len(filas), 1) / 10  # % de cada segundo
+        log.info("Rendimiento 5 min: %.0f msg/s | cola p95 %s ms, máx %s ms, %s s con cola > 500 ms | "
+                 "traba máx. del bot %s ms | procesando %.1f %% del tiempo | atraso p50 %s ms "
+                 "(incluye diferencia de reloj)", tasa, a["cola_p95"], a["cola_max"],
+                 a["seg_cola_500"], a["bucle_max"], proceso, a["p50"])
+        self._ultimo_resumen = ahora
 
     async def _cambiar_ventana(self, ws, m, t0):
         slug = pm.armar_slug(m.periodo, t0)
@@ -381,6 +443,13 @@ class MonitorWS:
     # ----------------------------------------------------------- mensajes
 
     def _procesar(self, crudo):
+        t_proc = time.perf_counter()
+        try:
+            self._procesar_mensaje(crudo)
+        finally:
+            self._proceso_seg += time.perf_counter() - t_proc
+
+    def _procesar_mensaje(self, crudo):
         ahora = time.time()
         self._ultimo_msg = ahora
         if isinstance(crudo, bytes):
@@ -396,6 +465,7 @@ class MonitorWS:
 
         with self._lock:
             self.mensajes += 1
+            self._mensajes_seg += 1
             for ev in eventos:
                 tipo = ev.get("event_type")
                 if tipo == "book":  # foto completa del libro
@@ -424,7 +494,7 @@ class MonitorWS:
                 ts = ev.get("timestamp")
                 if ts:
                     self._atraso_actual = ahora * 1000 - float(ts)
-                    self.atrasos.append(self._atraso_actual)
+                    self._atrasos_seg.append(self._atraso_actual)
 
             if tocados:
                 for m in self.mercados.values():
@@ -461,6 +531,8 @@ class MonitorWS:
                 "mejor_costo_par": costo, "max_pares": pares, "max_ganancia": ganancia,
                 "actualizaciones": 1,
                 "atraso_ms": int(self._atraso_actual) if self._atraso_actual is not None else "-",
+                "cola_ms": (int(self._atraso_actual - self.base_atraso())
+                            if self._atraso_actual is not None and self._minimos else "-"),
             }
         else:
             ep["mejor_costo_par"] = min(ep["mejor_costo_par"], costo)
@@ -479,9 +551,9 @@ class MonitorWS:
         ep["max_ganancia"] = round(ep["max_ganancia"], 4)
         self.episodios.append(ep)
         anexar_csv("oportunidades", COLUMNAS_OP, ep)
-        log.info("Oportunidad [%s] duró %d ms, hasta %s pares, ganancia máx. $%s (atraso %s ms)",
+        log.info("Oportunidad [%s] duró %d ms, hasta %s pares, ganancia máx. $%s (cola %s ms)",
                  ep["periodo"], ep["duracion_ms"], ep["max_pares"], ep["max_ganancia"],
-                 ep["atraso_ms"])
+                 ep["cola_ms"])
         m.episodio = None
 
     # ----------------------------------------------------------- foto por segundo
@@ -550,7 +622,7 @@ def main():
             partes = [f"[{per}] {u['mejor_up']}+{u['mejor_down']}={u['suma_mejores']}"
                       for per, (u, _, _) in e["mercados"].items() if u]
             estado = "conectado" if e["conectado"] else "conectando..."
-            print(f"\r{estado} | msgs {e['mensajes']} | atraso p50 {e['atraso']['p50']} ms | "
+            print(f"\r{estado} | msgs {e['mensajes']} | cola {e['atraso']['cola_p95']} ms | "
                   + " | ".join(partes) + "     ", end="")
     except KeyboardInterrupt:
         mon.detener()

@@ -68,9 +68,10 @@ def reporte(mon, sim):
         f"Tiempo corriendo     : {horas}",
         f"Mensajes recibidos   : {e['mensajes']:,}".replace(",", "."),
         f"Reconexiones         : {e['reconexiones']}",
-        (f"Atraso de los datos  : p50 {a['p50']} ms, p95 {a['p95']} ms, máx {a['max']} ms "
-         f"(cola p95 {a['cola_p95']} ms)" if a["p50"] is not None
-         else "Atraso de los datos  : sin datos"),
+        (f"Cola (últimos 60 s)  : p95 {a['cola_p95']} ms, máx {a['cola_max']} ms, "
+         f"traba máx. del bot {a['bucle_max']} ms" if a["p50"] is not None
+         else "Cola                 : sin datos"),
+        f"Diagnóstico completo : {CARPETA_DATOS}/diagnostico_FECHA.csv y resúmenes en bot.log",
         f"Oportunidades        : {len(e['episodios'])} (en esta sesión)",
     ]
     if sim:
@@ -131,7 +132,7 @@ def main():
             conex = "conectado" if e["conectado"] else "reconectando"
             saldo = f" | saldo ${sim.saldo:.2f}" if sim else ""
             print(f"\r{datetime.now():%H:%M:%S} {conex} | msgs {e['mensajes']} | "
-                  f"atraso {e['atraso']['p50'] if e['atraso']['p50'] is not None else '-'} ms | "
+                  f"cola {e['atraso']['cola_p95'] if e['atraso']['cola_p95'] is not None else '-'} ms | "
                   f"oport. {len(e['episodios'])}{saldo} | " + " ".join(partes) + "      ",
                   end="", flush=True)
     except KeyboardInterrupt:
