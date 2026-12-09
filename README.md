@@ -61,7 +61,8 @@ resumen del día.
 | `oportunidades_FECHA.csv` | Cada oportunidad con inicio, fin, duración, pares y ganancia máxima |
 | `operaciones_FECHA.csv` | Cada operación simulada y su resultado |
 | `simulador_demoraXms.json` | Estado del simulador (saldo y operaciones) para retomar |
-| `bot.log` | Registro de eventos: conexiones, reconexiones, errores, operaciones |
+| `bot.log` | Registro de eventos: conexiones, reconexiones, errores, operaciones y,
+  cada 5 minutos, mensajes por segundo y atraso de los datos |
 
 ### Herramientas de diagnóstico
 
@@ -81,6 +82,8 @@ python monitor_ws.py                      # monitor WebSocket sin simulación
       liquidación al cierre de la ventana y saldo virtual (`simulador.py`)
 - [x] Versión estable para correr horas: bot separado del dashboard, reconexión ante
       conexiones muertas, estado persistente y registro de eventos (`correr_bot.py`)
+- [x] Rendimiento: chequeo rápido por mensaje (2,6x más rápido), cola de WebSocket sin
+      límite (evita desconexiones por "slow consumer") y medición del atraso de los datos
 - [ ] Paso 3b: ejecución simulada en modo maker (órdenes límite)
 - [ ] Paso 4: análisis de resultados (oportunidades por día, duración, ganancia neta)
 

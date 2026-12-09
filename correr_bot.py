@@ -42,7 +42,7 @@ def configurar_log():
 
 def publicar_estado(mon, sim, args):
     """Foto del estado para el dashboard (se reescribe cada segundo)."""
-    e = mon.estado()
+    e = mon.estado(con_historial=False)
     escribir_json(ARCHIVO_ESTADO_BOT, {
         "actualizado": time.time(),
         "inicio": e["inicio"],
@@ -50,6 +50,7 @@ def publicar_estado(mon, sim, args):
         "mensajes": e["mensajes"],
         "reconexiones": e["reconexiones"],
         "umbral": e["umbral"],
+        "atraso": e["atraso"],
         "periodos": args.periodos,
         "mercados": {p: {"ultimo": u, "titulo": t, "oportunidad_abierta": ab}
                      for p, (u, t, ab) in e["mercados"].items()},
@@ -59,13 +60,17 @@ def publicar_estado(mon, sim, args):
 
 
 def reporte(mon, sim):
-    e = mon.estado()
+    e = mon.estado(con_historial=False)
+    a = e["atraso"]
     horas = timedelta(seconds=int(time.time() - (e["inicio"] or time.time())))
     lineas = [
         "", "=" * 50, "REPORTE FINAL", "=" * 50,
         f"Tiempo corriendo     : {horas}",
         f"Mensajes recibidos   : {e['mensajes']:,}".replace(",", "."),
         f"Reconexiones         : {e['reconexiones']}",
+        (f"Atraso de los datos  : p50 {a['p50']} ms, p95 {a['p95']} ms, máx {a['max']} ms "
+         f"(cola p95 {a['cola_p95']} ms)" if a["p50"] is not None
+         else "Atraso de los datos  : sin datos"),
         f"Oportunidades        : {len(e['episodios'])} (en esta sesión)",
     ]
     if sim:
@@ -120,12 +125,13 @@ def main():
         while True:
             time.sleep(1)
             publicar_estado(mon, sim, args)
-            e = mon.estado()
+            e = mon.estado(con_historial=False)
             partes = [f"[{per}] {u['suma_mejores']}" + (" ¡OPORTUNIDAD!" if ab else "")
                       for per, (u, _, ab) in e["mercados"].items() if u]
             conex = "conectado" if e["conectado"] else "reconectando"
             saldo = f" | saldo ${sim.saldo:.2f}" if sim else ""
             print(f"\r{datetime.now():%H:%M:%S} {conex} | msgs {e['mensajes']} | "
+                  f"atraso {e['atraso']['p50'] if e['atraso']['p50'] is not None else '-'} ms | "
                   f"oport. {len(e['episodios'])}{saldo} | " + " ".join(partes) + "      ",
                   end="", flush=True)
     except KeyboardInterrupt:

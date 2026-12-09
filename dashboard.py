@@ -158,9 +158,12 @@ def panel_en_vivo():
     else:
         corriendo = timedelta(seconds=int(time.time() - e["inicio"])) if e.get("inicio") else "-"
         estado = "🟢 Conectado en tiempo real" if e["conectado"] else "🟡 Reconectando..."
+        a = e.get("atraso") or {}
+        atraso = (f" · atraso de los datos {a['p50']} ms (p95 {a['p95']} ms)"
+                  if a.get("p50") is not None else "")
         st.caption(f"{estado} · corriendo hace {corriendo} · "
                    f"{e['mensajes']:,} mensajes · {e['reconexiones']} reconexiones"
-                   .replace(",", "."))
+                   .replace(",", ".") + atraso)
 
     # --- Tarjetas por mercado ---
     mercados = e.get("mercados", {})

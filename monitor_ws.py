@@ -1,28 +1,29 @@
 """
 Monitor en tiempo real por WebSocket (modo SOLO LECTURA)
 
-En vez de preguntar cada 2 segundos, se conecta al canal de mercado de
-Polymarket y recibe cada cambio del libro de ordenes al instante. Mantiene
-una copia local de los libros de Up y Down y re-evalua la estrategia con
-cada mensaje, asi no se pierde oportunidades que duran milisegundos.
+Se conecta al canal de mercado de Polymarket y recibe cada cambio del libro
+de ordenes al instante. Mantiene una copia local de los libros de Up y Down
+y, con cada mensaje, hace un chequeo rapido: ¿el par mas barato (mejor Up +
+mejor Down + comisiones) cuesta <= umbral? Solo si la respuesta es si hace
+el calculo completo. El resto (precios, costo de 10 pares, etc.) se calcula
+una vez por segundo para la foto.
 
-Guarda dos archivos en datos/:
+Tambien mide el ATRASO: cuanto tarda cada mensaje desde que Polymarket lo
+genera hasta que el bot lo procesa (usando la marca de tiempo del mensaje).
+
+Guarda en datos/:
   - lecturas_FECHA.csv      -> una foto por segundo de cada mercado
-  - oportunidades_FECHA.csv -> cada oportunidad, con su inicio, fin y duracion
+  - oportunidades_FECHA.csv -> cada oportunidad, con inicio, fin, duracion y atraso
 
 Uso por terminal:
   python monitor_ws.py                    -> 15m y 5m
   python monitor_ws.py --periodos 15m
-  python monitor_ws.py --umbral 0.97
 Para cortar: Ctrl + C
-
-El dashboard (dashboard.py) usa esta misma clase.
 """
 
 import argparse
 import asyncio
 import csv
-import json
 import logging
 import os
 import threading
@@ -33,21 +34,39 @@ from datetime import datetime
 import paso1_mercado as pm
 from paso2_monitor import CARPETA_DATOS, COLUMNAS, pares_rentables
 
+try:  # orjson es varias veces mas rapido; si no esta instalado, se usa json
+    import orjson as _json
+
+    def cargar_json(texto):
+        return _json.loads(texto)
+
+    def volcar_json(obj):
+        return _json.dumps(obj).decode()
+except ImportError:
+    import json as _json
+
+    def cargar_json(texto):
+        return _json.loads(texto)
+
+    def volcar_json(obj):
+        return _json.dumps(obj)
+
 try:  # websockets >= 13
     from websockets.asyncio.client import connect
 except ImportError:  # versiones anteriores
     from websockets import connect
 
 WS_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
-SEG_LATIDO = 10      # Polymarket pide un PING cada 10 segundos
-SEG_SIN_DATOS = 30   # sin ningun mensaje en este tiempo -> reconectar
+SEG_LATIDO = 10          # Polymarket pide un PING cada 10 segundos
+SEG_SIN_DATOS = 30       # sin ningun mensaje en este tiempo -> reconectar
 SEG_MERCADO_QUIETO = 90  # un mercado sin cambios en su libro este tiempo -> reconectar
+SEG_RESUMEN_LOG = 300    # cada cuanto se anota en el log un resumen de rendimiento
 
 log = logging.getLogger("bot")
 
 COLUMNAS_OP = [
     "inicio", "fin", "duracion_ms", "periodo", "slug", "seg_restantes_al_inicio",
-    "mejor_costo_par", "max_pares", "max_ganancia", "actualizaciones",
+    "mejor_costo_par", "max_pares", "max_ganancia", "actualizaciones", "atraso_ms",
 ]
 
 
@@ -55,16 +74,77 @@ def ahora_iso():
     return datetime.now().isoformat(timespec="milliseconds")
 
 
-def anexar_csv(nombre, columnas, fila):
-    os.makedirs(CARPETA_DATOS, exist_ok=True)
-    ruta = os.path.join(CARPETA_DATOS, f"{nombre}_{datetime.now():%Y-%m-%d}.csv")
-    nuevo = not os.path.exists(ruta)
-    with open(ruta, "a", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=columnas, extrasaction="ignore")
-        if nuevo:
-            w.writeheader()
-        w.writerow(fila)
+# ---------------------------------------------------------------------------
+# Escritura de CSV
+# ---------------------------------------------------------------------------
 
+class EscritorCSV:
+    """
+    Mantiene los archivos abiertos (en vez de abrir y cerrar cada vez, que en
+    Windows puede ser lento por el antivirus). Cambia de archivo solo al
+    cambiar el dia. Si un archivo existente tiene columnas viejas, lo migra.
+    """
+
+    def __init__(self):
+        self._abiertos = {}  # nombre -> (ruta, archivo, escritor)
+        self._lock = threading.Lock()
+
+    def anexar(self, nombre, columnas, fila, forzar=False):
+        with self._lock:
+            ruta = os.path.join(CARPETA_DATOS, f"{nombre}_{datetime.now():%Y-%m-%d}.csv")
+            actual = self._abiertos.get(nombre)
+            if actual is None or actual[0] != ruta:
+                if actual:
+                    actual[1].close()
+                actual = self._abrir(ruta, columnas)
+                self._abiertos[nombre] = actual
+            actual[2].writerow(fila)
+            if forzar:
+                actual[1].flush()
+
+    def _abrir(self, ruta, columnas):
+        os.makedirs(CARPETA_DATOS, exist_ok=True)
+        if os.path.exists(ruta):
+            with open(ruta, encoding="utf-8") as f:
+                encabezado = f.readline().strip().split(",")
+            if encabezado != columnas:  # archivo de una version anterior: lo migro
+                with open(ruta, encoding="utf-8") as f:
+                    filas = list(csv.DictReader(f))
+                with open(ruta, "w", newline="", encoding="utf-8") as f:
+                    w = csv.DictWriter(f, fieldnames=columnas, extrasaction="ignore")
+                    w.writeheader()
+                    w.writerows(filas)
+            archivo = open(ruta, "a", newline="", encoding="utf-8")
+            escritor = csv.DictWriter(archivo, fieldnames=columnas, extrasaction="ignore")
+        else:
+            archivo = open(ruta, "a", newline="", encoding="utf-8")
+            escritor = csv.DictWriter(archivo, fieldnames=columnas, extrasaction="ignore")
+            escritor.writeheader()
+        return ruta, archivo, escritor
+
+    def vaciar(self):
+        with self._lock:
+            for _, archivo, _ in self._abiertos.values():
+                archivo.flush()
+
+    def cerrar(self):
+        with self._lock:
+            for _, archivo, _ in self._abiertos.values():
+                archivo.close()
+            self._abiertos = {}
+
+
+ESCRITOR = EscritorCSV()
+
+
+def anexar_csv(nombre, columnas, fila):
+    """Para eventos poco frecuentes (oportunidades, operaciones): se graba al instante."""
+    ESCRITOR.anexar(nombre, columnas, fila, forzar=True)
+
+
+# ---------------------------------------------------------------------------
+# Estado de cada mercado
+# ---------------------------------------------------------------------------
 
 class MercadoWS:
     """Estado de un periodo (15m o 5m): ventana actual, tokens y ultima evaluacion."""
@@ -77,13 +157,27 @@ class MercadoWS:
         self.titulo = None
         self.up = None
         self.down = None
-        self.ultimo = None       # ultima evaluacion (mismas columnas que lecturas)
-        self.ultimo_cambio = 0.0 # hora del ultimo cambio recibido en sus libros
+        self.ultimo = None       # ultima foto calculada (mismas columnas que lecturas)
+        self.sucio = False       # hubo cambios desde la ultima foto
+        self.ultimo_cambio = 0.0
         self.episodio = None     # oportunidad en curso, si hay
 
 
+def mejor_precio(lado):
+    """Precio mas bajo de un lado del libro (dict precio -> cantidad)."""
+    return min(lado) if lado else None
+
+
+def costo_par(pu, pd):
+    return pu + pd + pm.comision(1, pu) + pm.comision(1, pd)
+
+
+# ---------------------------------------------------------------------------
+# Monitor
+# ---------------------------------------------------------------------------
+
 class MonitorWS:
-    """Corre en un hilo aparte; el dashboard o la terminal leen su estado()."""
+    """Corre en un hilo aparte; el bot y la terminal leen su estado()."""
 
     def __init__(self):
         self._lock = threading.RLock()
@@ -95,14 +189,19 @@ class MonitorWS:
         self.umbral = pm.UMBRAL
         self.mercados = {}
         self.libros = {}                     # asset_id -> {"asks": {precio: cant}, "bids": {...}}
-        self.historial = deque(maxlen=3000)  # fotos por segundo (para el grafico)
+        self.historial = deque(maxlen=3000)  # fotos por segundo
         self.episodios = deque(maxlen=500)   # oportunidades cerradas
         self.errores = deque(maxlen=5)
         self.mensajes = 0
         self.reconexiones = 0
         self.inicio = None
+        self.simulador = None
         self._ultimo_msg = 0.0
-        self.simulador = None                # opcional: simulador.SimuladorTaker
+        # medicion de atraso (ms): ultimos valores y el atraso del mensaje actual
+        self.atrasos = deque(maxlen=5000)
+        self._atraso_actual = None
+        self._ultimo_resumen = 0.0
+        self._mensajes_resumen = 0
 
     # ----------------------------------------------------------- control
 
@@ -114,7 +213,7 @@ class MonitorWS:
         self.libros = {}
         self._parar.clear()
         self.corriendo = True
-        self.inicio = time.time()
+        self.inicio = self._ultimo_resumen = time.time()
         self._hilo = threading.Thread(target=lambda: asyncio.run(self._principal()), daemon=True)
         self._hilo.start()
 
@@ -125,11 +224,30 @@ class MonitorWS:
         with self._lock:
             for m in self.mercados.values():
                 self._cerrar_episodio(m)
+        ESCRITOR.vaciar()
         self.corriendo = False
         self.conectado = False
 
-    def estado(self):
+    def estadisticas_atraso(self):
+        """Percentiles del atraso. 'cola' = atraso por encima del minimo visto, que
+        elimina la diferencia de reloj entre tu PC y Polymarket."""
+        with self._lock:
+            valores = sorted(self.atrasos)
+        if not valores:
+            return {"p50": None, "p95": None, "max": None, "cola_p95": None, "muestras": 0}
+        n = len(valores)
+        minimo = valores[0]
+        return {
+            "p50": int(valores[n // 2]),
+            "p95": int(valores[min(n - 1, int(n * 0.95))]),
+            "max": int(valores[-1]),
+            "cola_p95": int(valores[min(n - 1, int(n * 0.95))] - minimo),
+            "muestras": n,
+        }
+
+    def estado(self, con_historial=True):
         """Copia segura del estado para mostrar."""
+        atraso = self.estadisticas_atraso()
         with self._lock:
             return {
                 "corriendo": self.corriendo,
@@ -138,10 +256,11 @@ class MonitorWS:
                 "reconexiones": self.reconexiones,
                 "inicio": self.inicio,
                 "umbral": self.umbral,
+                "atraso": atraso,
                 "mercados": {p: (dict(m.ultimo) if m.ultimo else None, m.titulo,
                                  m.episodio is not None)
                              for p, m in self.mercados.items()},
-                "historial": list(self.historial),
+                "historial": list(self.historial) if con_historial else [],
                 "episodios": list(self.episodios),
                 "errores": list(self.errores),
             }
@@ -156,16 +275,20 @@ class MonitorWS:
     async def _principal(self):
         while not self._parar.is_set():
             try:
-                async with connect(WS_URL, ping_interval=None) as ws:
+                # max_queue=None: la libreria siempre vacia la conexion aunque el bot
+                # este ocupado un momento. Sin esto, con la cola por defecto (16
+                # mensajes) Polymarket corta con "slow consumer: send buffer full".
+                async with connect(WS_URL, ping_interval=None, max_queue=None,
+                                   max_size=None) as ws:
                     self.conectado = True
                     self._ultimo_msg = time.time()
-                    log.info("WebSocket conectado")
                     self._ws_inicial = False
+                    log.info("WebSocket conectado")
                     with self._lock:
                         self.libros = {}
                         for m in self.mercados.values():
-                            m.t0 = None  # fuerza a suscribirse de nuevo
-                            m.up = m.down = None  # conexion nueva: no hay nada que desuscribir
+                            m.t0 = None           # fuerza a suscribirse de nuevo
+                            m.up = m.down = None  # conexion nueva: nada que desuscribir
                     tareas = [asyncio.create_task(self._latido(ws)),
                               asyncio.create_task(self._reloj(ws))]
                     try:
@@ -181,7 +304,7 @@ class MonitorWS:
             if not self._parar.is_set():
                 self.reconexiones += 1
                 log.info("Reconectando en 2 s (reconexión n.º %d)", self.reconexiones)
-                await asyncio.sleep(2)  # reintento
+                await asyncio.sleep(2)
 
     async def _latido(self, ws):
         while True:
@@ -189,18 +312,19 @@ class MonitorWS:
             await ws.send("PING")
 
     async def _reloj(self, ws):
-        """Cada segundo: revisa cambio de ventana y guarda una foto."""
+        """Cada segundo: revisa cambio de ventana, conexion congelada y guarda una foto."""
         try:
             while not self._parar.is_set():
                 for m in self.mercados.values():
                     t0 = pm.inicio_ventana(m.periodo)
                     if t0 != m.t0:
                         await self._cambiar_ventana(ws, m, t0)
-                if time.time() - self._ultimo_msg > SEG_SIN_DATOS:
+                ahora = time.time()
+                if ahora - self._ultimo_msg > SEG_SIN_DATOS:
                     self._error(f"{SEG_SIN_DATOS} s sin datos: la conexión parece muerta, reconectando")
                     break
                 quietos = [m.periodo for m in self.mercados.values()
-                           if m.up and time.time() - m.ultimo_cambio > SEG_MERCADO_QUIETO]
+                           if m.up and ahora - m.ultimo_cambio > SEG_MERCADO_QUIETO]
                 if quietos:
                     self._error(f"{quietos} sin cambios hace {SEG_MERCADO_QUIETO} s: "
                                 "datos congelados, reconectando")
@@ -208,12 +332,21 @@ class MonitorWS:
                 self._foto()
                 if self.simulador:
                     self.simulador.tick()
+                if ahora - self._ultimo_resumen >= SEG_RESUMEN_LOG:
+                    self._resumen_rendimiento(ahora)
                 await asyncio.sleep(1)
         except asyncio.CancelledError:
             raise
         except Exception as e:
             self._error(f"reloj: {e!r}")
         await ws.close()  # al detener (o ante un error) se corta la conexion
+
+    def _resumen_rendimiento(self, ahora):
+        a = self.estadisticas_atraso()
+        tasa = (self.mensajes - self._mensajes_resumen) / (ahora - self._ultimo_resumen)
+        log.info("Rendimiento: %.0f msg/s | atraso p50 %s ms, p95 %s ms, máx %s ms | cola p95 %s ms",
+                 tasa, a["p50"], a["p95"], a["max"], a["cola_p95"])
+        self._ultimo_resumen, self._mensajes_resumen = ahora, self.mensajes
 
     async def _cambiar_ventana(self, ws, m, t0):
         slug = pm.armar_slug(m.periodo, t0)
@@ -232,30 +365,33 @@ class MonitorWS:
             for a in viejos:
                 self.libros.pop(a, None)
             m.t0, m.slug, m.titulo = t0, slug, tokens["titulo"]
-            m.up, m.down = tokens["Up"], tokens["Down"]
+            m.up, m.down = nuevos
             m.ultimo = None
             m.ultimo_cambio = time.time()
 
         log.info("[%s] Suscripto a la ventana: %s", m.periodo, m.titulo)
         if not self._ws_inicial:
-            await ws.send(json.dumps({"type": "market", "assets_ids": nuevos}))
+            await ws.send(volcar_json({"type": "market", "assets_ids": nuevos}))
             self._ws_inicial = True
         else:
-            await ws.send(json.dumps({"assets_ids": nuevos, "operation": "subscribe"}))
+            await ws.send(volcar_json({"assets_ids": nuevos, "operation": "subscribe"}))
         if viejos:
-            await ws.send(json.dumps({"assets_ids": viejos, "operation": "unsubscribe"}))
+            await ws.send(volcar_json({"assets_ids": viejos, "operation": "unsubscribe"}))
 
     # ----------------------------------------------------------- mensajes
 
     def _procesar(self, crudo):
-        self._ultimo_msg = time.time()
-        if not isinstance(crudo, str) or crudo.strip() in ("", "PONG"):
+        ahora = time.time()
+        self._ultimo_msg = ahora
+        if isinstance(crudo, bytes):
+            crudo = crudo.decode("utf-8", "replace")
+        if not crudo or crudo == "PONG" or crudo[0] not in "[{":
             return
         try:
-            datos = json.loads(crudo)
+            datos = cargar_json(crudo)
         except ValueError:
             return
-        eventos = datos if isinstance(datos, list) else [datos]
+        eventos = datos if isinstance(datos, list) else (datos,)
         tocados = set()
 
         with self._lock:
@@ -264,75 +400,73 @@ class MonitorWS:
                 tipo = ev.get("event_type")
                 if tipo == "book":  # foto completa del libro
                     self.libros[ev["asset_id"]] = {
-                        "asks": {float(x["price"]): float(x["size"]) for x in ev.get("asks", [])},
-                        "bids": {float(x["price"]): float(x["size"]) for x in ev.get("bids", [])},
+                        "asks": {float(x["price"]): float(x["size"]) for x in ev.get("asks", ())},
+                        "bids": {float(x["price"]): float(x["size"]) for x in ev.get("bids", ())},
                     }
                     tocados.add(ev["asset_id"])
                 elif tipo == "price_change":  # cambio en un nivel de precio
-                    cambios = ev.get("price_changes") or [
-                        dict(c, asset_id=ev.get("asset_id")) for c in ev.get("changes", [])]
+                    cambios = ev.get("price_changes")
+                    if cambios is None:  # formato anterior
+                        cambios = [dict(c, asset_id=ev.get("asset_id")) for c in ev.get("changes", ())]
                     for c in cambios:
                         libro = self.libros.get(c.get("asset_id"))
                         if libro is None:
                             continue
-                        lado = "asks" if str(c.get("side")).upper() == "SELL" else "bids"
+                        lado = libro["asks"] if c.get("side") in ("SELL", "sell") else libro["bids"]
                         precio, cant = float(c["price"]), float(c["size"])
                         if cant <= 0:
-                            libro[lado].pop(precio, None)
+                            lado.pop(precio, None)
                         else:
-                            libro[lado][precio] = cant  # size = cantidad total nueva en ese precio
+                            lado[precio] = cant  # size = cantidad total nueva en ese precio
                         tocados.add(c["asset_id"])
+                else:
+                    continue
+                ts = ev.get("timestamp")
+                if ts:
+                    self._atraso_actual = ahora * 1000 - float(ts)
+                    self.atrasos.append(self._atraso_actual)
 
-            for m in self.mercados.values():
-                if m.up in tocados or m.down in tocados:
-                    m.ultimo_cambio = time.time()
-                    self._evaluar(m)
+            if tocados:
+                for m in self.mercados.values():
+                    if m.up in tocados or m.down in tocados:
+                        m.ultimo_cambio = ahora
+                        m.sucio = True
+                        self._chequeo_rapido(m)
 
-    def _evaluar(self, m):
-        """Recalcula la estrategia con los libros actuales (con el lock tomado)."""
+    def _chequeo_rapido(self, m):
+        """Solo mira el par mas barato. Hay oportunidad si y solo si ese par cuesta <= umbral."""
         lu, ld = self.libros.get(m.up), self.libros.get(m.down)
         if not lu or not ld:
             return
-        asks_up, asks_down = sorted(lu["asks"].items()), sorted(ld["asks"].items())
-        r = pm.analizar(asks_up, asks_down, 10)
-        pares, ganancia = pares_rentables(asks_up, asks_down, self.umbral)
-        resta = int(m.t0 + pm.DURACION[m.periodo] - time.time())
-
-        m.ultimo = {
-            "hora": ahora_iso(),
-            "periodo": m.periodo,
-            "slug": m.slug,
-            "seg_restantes": resta,
-            "mejor_up": r["mejor_up"],
-            "acciones_up": asks_up[0][1] if asks_up else 0,
-            "mejor_down": r["mejor_down"],
-            "acciones_down": asks_down[0][1] if asks_down else 0,
-            "suma_mejores": round(r["suma_mejores"], 4) if r["suma_mejores"] else "",
-            "costo_10_pares": round(r["costo_par_con_comision"], 4) if r["costo_par_con_comision"] else "",
-            "pares_rentables": round(pares, 2),
-            "ganancia_si_compraba": round(ganancia, 4),
-        }
-
-        if pares > 0:
-            pu, pd = asks_up[0][0], asks_down[0][0]
-            costo = pu + pd + pm.comision(1, pu) + pm.comision(1, pd)
-            ep = m.episodio
-            if ep is None:
-                if self.simulador:
-                    self.simulador.al_abrir_oportunidad(self, m, asks_up, asks_down)
-                m.episodio = {
-                    "inicio": ahora_iso(), "_t": time.time(), "periodo": m.periodo,
-                    "slug": m.slug, "seg_restantes_al_inicio": resta,
-                    "mejor_costo_par": costo, "max_pares": pares,
-                    "max_ganancia": ganancia, "actualizaciones": 1,
-                }
-            else:
-                ep["mejor_costo_par"] = min(ep["mejor_costo_par"], costo)
-                ep["max_pares"] = max(ep["max_pares"], pares)
-                ep["max_ganancia"] = max(ep["max_ganancia"], ganancia)
-                ep["actualizaciones"] += 1
+        pu, pd = mejor_precio(lu["asks"]), mejor_precio(ld["asks"])
+        if pu is not None and pd is not None and costo_par(pu, pd) <= self.umbral:
+            self._oportunidad(m, pu, pd)
         elif m.episodio:
             self._cerrar_episodio(m)
+
+    def _oportunidad(self, m, pu, pd):
+        """Hay oportunidad: calculo completo (pasa pocas veces, asi que puede ser lento)."""
+        asks_up = sorted(self.libros[m.up]["asks"].items())
+        asks_down = sorted(self.libros[m.down]["asks"].items())
+        pares, ganancia = pares_rentables(asks_up, asks_down, self.umbral)
+        costo = costo_par(pu, pd)
+        ep = m.episodio
+        if ep is None:
+            if self.simulador:
+                self.simulador.al_abrir_oportunidad(self, m, asks_up, asks_down)
+            m.episodio = {
+                "inicio": ahora_iso(), "_t": time.time(), "periodo": m.periodo,
+                "slug": m.slug,
+                "seg_restantes_al_inicio": int(m.t0 + pm.DURACION[m.periodo] - time.time()),
+                "mejor_costo_par": costo, "max_pares": pares, "max_ganancia": ganancia,
+                "actualizaciones": 1,
+                "atraso_ms": int(self._atraso_actual) if self._atraso_actual is not None else "-",
+            }
+        else:
+            ep["mejor_costo_par"] = min(ep["mejor_costo_par"], costo)
+            ep["max_pares"] = max(ep["max_pares"], pares)
+            ep["max_ganancia"] = max(ep["max_ganancia"], ganancia)
+            ep["actualizaciones"] += 1
 
     def _cerrar_episodio(self, m):
         ep = m.episodio
@@ -345,20 +479,50 @@ class MonitorWS:
         ep["max_ganancia"] = round(ep["max_ganancia"], 4)
         self.episodios.append(ep)
         anexar_csv("oportunidades", COLUMNAS_OP, ep)
-        log.info("Oportunidad [%s] duró %d ms, hasta %s pares, ganancia máx. $%s",
-                 ep["periodo"], ep["duracion_ms"], ep["max_pares"], ep["max_ganancia"])
+        log.info("Oportunidad [%s] duró %d ms, hasta %s pares, ganancia máx. $%s (atraso %s ms)",
+                 ep["periodo"], ep["duracion_ms"], ep["max_pares"], ep["max_ganancia"],
+                 ep["atraso_ms"])
         m.episodio = None
+
+    # ----------------------------------------------------------- foto por segundo
+
+    def _calcular_fila(self, m):
+        lu, ld = self.libros.get(m.up), self.libros.get(m.down)
+        if not lu or not ld:
+            return None
+        asks_up, asks_down = sorted(lu["asks"].items()), sorted(ld["asks"].items())
+        r = pm.analizar(asks_up, asks_down, 10)
+        pares, ganancia = pares_rentables(asks_up, asks_down, self.umbral)
+        return {
+            "hora": ahora_iso(),
+            "periodo": m.periodo,
+            "slug": m.slug,
+            "seg_restantes": int(m.t0 + pm.DURACION[m.periodo] - time.time()),
+            "mejor_up": r["mejor_up"],
+            "acciones_up": asks_up[0][1] if asks_up else 0,
+            "mejor_down": r["mejor_down"],
+            "acciones_down": asks_down[0][1] if asks_down else 0,
+            "suma_mejores": round(r["suma_mejores"], 4) if r["suma_mejores"] else "",
+            "costo_10_pares": round(r["costo_par_con_comision"], 4) if r["costo_par_con_comision"] else "",
+            "pares_rentables": round(pares, 2),
+            "ganancia_si_compraba": round(ganancia, 4),
+        }
 
     def _foto(self):
         with self._lock:
             for m in self.mercados.values():
+                if m.sucio:
+                    m.ultimo = self._calcular_fila(m) or m.ultimo
+                    m.sucio = False
                 if not m.ultimo:
                     continue
                 fila = dict(m.ultimo)
                 fila["hora"] = datetime.now().isoformat(timespec="seconds")
                 fila["seg_restantes"] = int(m.t0 + pm.DURACION[m.periodo] - time.time())
+                m.ultimo["seg_restantes"] = fila["seg_restantes"]
                 self.historial.append(fila)
-                anexar_csv("lecturas", COLUMNAS, fila)
+                ESCRITOR.anexar("lecturas", COLUMNAS, fila)
+        ESCRITOR.vaciar()
 
 
 # ---------------------------------------------------------------------------
@@ -378,18 +542,16 @@ def main():
     try:
         while True:
             time.sleep(1)
-            e = mon.estado()
+            e = mon.estado(con_historial=False)
             for ep in e["episodios"][vistos:]:
                 print(f"\n*** OPORTUNIDAD [{ep['periodo']}] duró {ep['duracion_ms']} ms, "
                       f"hasta {ep['max_pares']} pares, ganancia ${ep['max_ganancia']} ***")
             vistos = len(e["episodios"])
-            partes = []
-            for per, (u, _, abierta) in e["mercados"].items():
-                if u:
-                    partes.append(f"[{per}] {u['mejor_up']}+{u['mejor_down']}={u['suma_mejores']}"
-                                  f"{' OPORTUNIDAD' if abierta else ''} ({u['seg_restantes']}s)")
+            partes = [f"[{per}] {u['mejor_up']}+{u['mejor_down']}={u['suma_mejores']}"
+                      for per, (u, _, _) in e["mercados"].items() if u]
             estado = "conectado" if e["conectado"] else "conectando..."
-            print(f"\r{estado} | msgs {e['mensajes']} | " + " | ".join(partes) + "     ", end="")
+            print(f"\r{estado} | msgs {e['mensajes']} | atraso p50 {e['atraso']['p50']} ms | "
+                  + " | ".join(partes) + "     ", end="")
     except KeyboardInterrupt:
         mon.detener()
         print(f"\n\nListo. {len(mon.episodios)} oportunidades registradas en {CARPETA_DATOS}/")
